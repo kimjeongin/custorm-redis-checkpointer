@@ -1,0 +1,17 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# env & local
+.env
+.gradio/
+
+# Claude Code machine-local settings (permissions etc.)
+.claude/settings.local.json
+
+# OS
+.DS_Store

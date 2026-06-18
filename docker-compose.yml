@@ -1,0 +1,44 @@
+# Test infrastructure: Redis 8 (bundles the query engine + JSON the
+# checkpointer needs) and RedisInsight (the dashboard).
+#
+# The app itself (FastAPI + Gradio) runs on the host via `uv run`, so it can
+# reach Ollama at localhost:11434 without extra container networking.
+services:
+  redis:
+    image: redis:8
+    container_name: crc-redis
+    ports:
+      - "6379:6379"
+    # Persist to disk so checkpoints survive restarts (nice for inspecting them).
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redisinsight:
+    image: redis/redisinsight:latest
+    container_name: crc-redisinsight
+    ports:
+      - "5540:5540"
+    environment:
+      # Skip the EULA/telemetry consent screen.
+      RI_ACCEPT_TERMS_AND_CONDITIONS: "true"
+      # Pre-register the Redis connection so the DB shows up automatically.
+      # (Single connection -> the "*" suffix is omitted; host is the compose
+      # service name "redis".)
+      RI_REDIS_HOST: redis
+      RI_REDIS_PORT: "6379"
+      RI_REDIS_ALIAS: crc-redis
+    volumes:
+      - redisinsight-data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis-data:
+  redisinsight-data:
