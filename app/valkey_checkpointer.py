@@ -1,4 +1,4 @@
-"""A hand-written LangGraph checkpointer for Valkey (or any RESP server).
+"""A hand-written LangGraph checkpointer for Valkey, on the native client.
 
 Why this exists
 ---------------
@@ -15,6 +15,10 @@ identical to the built-in savers (it passes the same get/put/list/delete
 contract); only the storage layout differs. As a bonus it sets a **native,
 sliding TTL** on every write, so idle threads evaporate on their own — no cron.
 
+Client: **Valkey GLIDE** (``valkey-glide``) — the official Rust-core Valkey
+client. Atomic multi-key writes use a ``Batch(is_atomic=True)`` executed with
+``client.exec(...)`` (GLIDE's replacement for redis-py pipelines).
+
 Storage layout (all keys human-readable in RedisInsight)
 --------------------------------------------------------
 - ``{prefix}:cp:{thread}:{ns}:{checkpoint_id}``     HASH  {cp, metadata, parent}
@@ -24,7 +28,8 @@ Storage layout (all keys human-readable in RedisInsight)
 
 Checkpoint ids are time-sortable (uuid6), so the per-thread sorted set replaces
 RediSearch for "latest" and "list" — exactly how the SQLite/Postgres savers
-rely on ``ORDER BY checkpoint_id``.
+rely on ``ORDER BY checkpoint_id``. (Equal scores → GLIDE's
+``zrange(..., reverse=True)`` returns reverse-lexicographic = newest first.)
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ import json
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
+from glide import Batch, GlideClient, RangeByIndex
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     WRITES_IDX_MAP,
@@ -44,16 +50,20 @@ from langgraph.checkpoint.base import (
     SerializerProtocol,
     get_checkpoint_metadata,
 )
-from redis.asyncio import Redis
 
 _SEP = b"\x00"  # NUL: never appears in serializer type tags or channel names
+_FULL_RANGE = RangeByIndex(0, -1)
+
+
+def _s(raw: Any) -> str:
+    return raw.decode() if isinstance(raw, (bytes, bytearray)) else raw
 
 
 class AsyncValkeySaver(BaseCheckpointSaver):
-    """Async LangGraph checkpointer backed by core Valkey/Redis commands.
+    """Async LangGraph checkpointer backed by core Valkey commands (GLIDE client).
 
     Args:
-        client: A connected ``redis.asyncio.Redis`` (``decode_responses=False``).
+        client: A connected ``glide.GlideClient``.
         ttl_seconds: Sliding expiry refreshed on every write. ``None``/``0``
             disables expiry (checkpoints persist forever).
         key_prefix: Namespace for all keys this saver creates.
@@ -62,7 +72,7 @@ class AsyncValkeySaver(BaseCheckpointSaver):
 
     def __init__(
         self,
-        client: Redis,
+        client: GlideClient,
         *,
         ttl_seconds: int | None = None,
         key_prefix: str = "checkpoint",
@@ -87,6 +97,9 @@ class AsyncValkeySaver(BaseCheckpointSaver):
     def _threads_key(self) -> str:
         return f"{self.key_prefix}:threads"
 
+    def _thread_token(self, thread_id: str, ns: str) -> str:
+        return f"{thread_id}{_SEP.decode()}{ns}"
+
     # ------------------------------------------------------------ (de)serialize
     @staticmethod
     def _pack(type_: str, blob: bytes) -> bytes:
@@ -105,10 +118,22 @@ class AsyncValkeySaver(BaseCheckpointSaver):
         channel, type_, blob = packed.split(_SEP, 2)
         return channel.decode(), self.serde.loads_typed((type_.decode(), blob))
 
-    def _expire(self, pipe: Any, *keys: str) -> None:
+    def _expire(self, batch: Batch, *keys: str) -> None:
         if self.ttl_seconds:
             for key in keys:
-                pipe.expire(key, self.ttl_seconds)
+                batch.expire(key, self.ttl_seconds)
+
+    async def _scan(self, match: str) -> AsyncIterator[bytes]:
+        cursor: Any = b"0"
+        while True:
+            cursor, keys = await self.client.scan(cursor, match=match, count=500)
+            for key in keys:
+                yield key
+            if cursor == b"0":
+                break
+
+    async def ping(self) -> bool:
+        return bool(await self.client.ping())
 
     # --------------------------------------------------------------- writes
     async def aput(
@@ -140,12 +165,12 @@ class AsyncValkeySaver(BaseCheckpointSaver):
         if parent_id is not None:
             mapping[b"parent"] = parent_id.encode()
 
-        async with self.client.pipeline(transaction=True) as pipe:
-            pipe.hset(cp_key, mapping=mapping)
-            pipe.zadd(index_key, {checkpoint_id: 0})
-            pipe.sadd(self._threads_key, f"{thread_id}{_SEP.decode()}{checkpoint_ns}")
-            self._expire(pipe, cp_key, index_key)
-            await pipe.execute()
+        batch = Batch(is_atomic=True)
+        batch.hset(cp_key, mapping)
+        batch.zadd(index_key, {checkpoint_id: 0})
+        batch.sadd(self._threads_key, [self._thread_token(thread_id, checkpoint_ns)])
+        self._expire(batch, cp_key, index_key)
+        await self.client.exec(batch, raise_on_error=True)
 
         return {
             "configurable": {
@@ -178,11 +203,11 @@ class AsyncValkeySaver(BaseCheckpointSaver):
             inner_idx = WRITES_IDX_MAP.get(channel, idx)
             mapping[f"{task_id}:{inner_idx}".encode()] = self._dump_write(channel, value)
 
-        async with self.client.pipeline(transaction=True) as pipe:
-            pipe.hset(writes_key, mapping=mapping)
-            # writing pending writes counts as activity -> refresh the thread's TTL
-            self._expire(pipe, writes_key, cp_key, index_key)
-            await pipe.execute()
+        batch = Batch(is_atomic=True)
+        batch.hset(writes_key, mapping)
+        # writing pending writes counts as activity -> refresh the thread's TTL
+        self._expire(batch, writes_key, cp_key, index_key)
+        await self.client.exec(batch, raise_on_error=True)
 
     # ---------------------------------------------------------------- reads
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
@@ -216,8 +241,8 @@ class AsyncValkeySaver(BaseCheckpointSaver):
         count = 0
         for thread_id, checkpoint_ns in namespaces:
             index_key = self._index_key(thread_id, checkpoint_ns)
-            for raw in await self.client.zrevrange(index_key, 0, -1):  # newest first
-                checkpoint_id = raw.decode() if isinstance(raw, bytes) else raw
+            for raw in await self.client.zrange(index_key, _FULL_RANGE, reverse=True):
+                checkpoint_id = _s(raw)
                 if before_id is not None and checkpoint_id >= before_id:
                     continue
                 tup = await self._load_tuple(thread_id, checkpoint_ns, checkpoint_id)
@@ -238,29 +263,31 @@ class AsyncValkeySaver(BaseCheckpointSaver):
         )
         keys: list[bytes] = []
         for pattern in patterns:
-            async for key in self.client.scan_iter(match=pattern, count=500):
+            async for key in self._scan(pattern):
                 keys.append(key)
-        if keys:
-            await self.client.delete(*keys)
+        for i in range(0, len(keys), 500):
+            await self.client.delete(keys[i : i + 500])
 
         token_prefix = (thread_id + _SEP.decode()).encode()
         dead = [
             tok
             for tok in await self.client.smembers(self._threads_key)
-            if (tok if isinstance(tok, bytes) else tok.encode()).startswith(token_prefix)
+            if (tok if isinstance(tok, (bytes, bytearray)) else tok.encode()).startswith(
+                token_prefix
+            )
         ]
         if dead:
-            await self.client.srem(self._threads_key, *dead)
+            await self.client.srem(self._threads_key, list(dead))
 
     # ------------------------------------------------------------- internals
     async def _latest_checkpoint_id(self, thread_id: str, ns: str) -> str | None:
         index_key = self._index_key(thread_id, ns)
-        for raw in await self.client.zrevrange(index_key, 0, -1):
-            checkpoint_id = raw.decode() if isinstance(raw, bytes) else raw
-            if await self.client.exists(self._cp_key(thread_id, ns, checkpoint_id)):
+        for raw in await self.client.zrange(index_key, _FULL_RANGE, reverse=True):
+            checkpoint_id = _s(raw)
+            if await self.client.exists([self._cp_key(thread_id, ns, checkpoint_id)]):
                 return checkpoint_id
             # index points at an expired/deleted checkpoint -> prune lazily
-            await self.client.zrem(index_key, raw)
+            await self.client.zrem(index_key, [raw])
         return None
 
     async def _load_tuple(
@@ -312,7 +339,7 @@ class AsyncValkeySaver(BaseCheckpointSaver):
             return []
         rows: list[tuple[str, int, str, Any]] = []
         for field, packed in raw.items():
-            name = field.decode() if isinstance(field, bytes) else field
+            name = _s(field)
             task_id, _, idx_str = name.rpartition(":")
             try:
                 idx = int(idx_str)
@@ -326,8 +353,7 @@ class AsyncValkeySaver(BaseCheckpointSaver):
     async def _all_namespaces(self) -> list[tuple[str, str]]:
         out: list[tuple[str, str]] = []
         for tok in await self.client.smembers(self._threads_key):
-            text = tok.decode() if isinstance(tok, bytes) else tok
-            thread_id, _, ns = text.partition(_SEP.decode())
+            thread_id, _, ns = _s(tok).partition(_SEP.decode())
             out.append((thread_id, ns))
         return out
 

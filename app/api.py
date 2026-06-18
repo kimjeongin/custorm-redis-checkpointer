@@ -1,7 +1,6 @@
 import json
 
 import httpx
-import redis.asyncio as aredis
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
@@ -23,10 +22,8 @@ async def health():
     status: dict = {"app": "ok", "model": settings.ollama_model}
 
     try:
-        client = aredis.from_url(settings.valkey_url)
-        await client.ping()
-        await client.aclose()
-        status["valkey"] = "connected"
+        cp = chat.runtime.checkpointer
+        status["valkey"] = "connected" if cp and await cp.ping() else "not ready"
     except Exception as exc:  # noqa: BLE001
         status["valkey"] = f"error: {exc}"
 

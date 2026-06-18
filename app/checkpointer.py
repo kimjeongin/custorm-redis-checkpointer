@@ -1,9 +1,35 @@
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
-from redis.asyncio import Redis
+from glide import (
+    GlideClient,
+    GlideClientConfiguration,
+    NodeAddress,
+    ServerCredentials,
+)
 
 from .config import settings
 from .valkey_checkpointer import AsyncValkeySaver
+
+
+def _client_config() -> GlideClientConfiguration:
+    """Build a GLIDE standalone config from the ``redis://`` URL.
+
+    GLIDE takes host/port (not a URL), so we parse it. RESP3 is GLIDE's default.
+    """
+    parsed = urlparse(settings.valkey_url)
+    credentials = (
+        ServerCredentials(password=parsed.password, username=parsed.username or None)
+        if parsed.password
+        else None
+    )
+    db_part = (parsed.path or "").strip("/")
+    return GlideClientConfiguration(
+        [NodeAddress(parsed.hostname or "localhost", parsed.port or 6379)],
+        credentials=credentials,
+        database_id=int(db_part) if db_part.isdigit() else None,
+        request_timeout=5000,
+    )
 
 
 @asynccontextmanager
@@ -16,14 +42,9 @@ async def make_checkpointer():
 
     Unlike the official Redis saver there is **no ``asetup()``** — the custom
     saver speaks only core commands, so there are no RediSearch indices to
-    create. We open a RESP3 connection with raw bytes (the saver stores
-    serialized blobs) and close it on shutdown.
+    create. We open a GLIDE (Valkey-native) client and close it on shutdown.
     """
-    client = Redis.from_url(
-        settings.valkey_url,
-        protocol=3,  # RESP3
-        decode_responses=False,  # we store/read raw serialized bytes
-    )
+    client = await GlideClient.create(_client_config())
     try:
         yield AsyncValkeySaver(
             client,
@@ -31,4 +52,4 @@ async def make_checkpointer():
             key_prefix=settings.checkpoint_key_prefix,
         )
     finally:
-        await client.aclose()
+        await client.close()

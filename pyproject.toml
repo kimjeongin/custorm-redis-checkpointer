@@ -11,11 +11,9 @@ dependencies = [
     "langchain>=1.3.9",
     "langgraph>=1.2.5",
     "langchain-ollama>=1.1.0",
-    # Client only — talks to Valkey over RESP (any RESP server works). We use
-    # core commands in app/valkey_checkpointer.py, so no modules / no redisvl.
-    # Dropping langgraph-checkpoint-redis removes the old redis<8 cap, so uv
-    # resolves the latest client.
-    "redis>=5.2",
+    # Valkey-native client (Rust core). We use only core commands in
+    # app/valkey_checkpointer.py — no modules, no RediSearch/RedisJSON.
+    "valkey-glide>=2.4.1",
     "pydantic-settings>=2.7.0",
     "httpx>=0.28.0",
 ]

@@ -34,7 +34,7 @@ FastAPI + LangChain + LangGraph + Ollama 로 만든 **멀티턴 챗봇**입니�
 | 백엔드 | FastAPI, Uvicorn |
 | 그래프/LLM | LangGraph 1.x, LangChain 1.x, `langchain-ollama` (ChatOllama) |
 | 체크포인터 | **직접 구현** `AsyncValkeySaver` (`BaseCheckpointSaver` 상속, 코어 명령어만) |
-| 클라이언트 | `redis-py` (RESP3) — Valkey 에 그대로 연결 |
+| 클라이언트 | **Valkey GLIDE** (`valkey-glide`, Rust 코어 네이티브 클라이언트, RESP3) |
 | UI | Gradio 6.x (FastAPI 에 mount) |
 | 모델 | Ollama `qwen3.5:2b` (호스트에서 실행) |
 | 저장소 | **Valkey 9.1** (모듈 불필요) |
@@ -134,11 +134,14 @@ http://localhost:5540 접속하면 **`crc-valkey` 데이터베이스가 이미 �
 
 ## 참고 / 트러블슈팅
 
-- **redis-py 로 Valkey 에 붙어도 되나?** — 됩니다. Valkey 는 RESP 프로토콜 호환이고,
-  성능은 **서버**(독립 프로세스)가 내므로 클라이언트 선택과 무관합니다. Valkey 는 클라이언트
-  호환을 위해 `redis_version` 을 `7.2.4` 로 보고하지만, 실제 엔진 버전은 INFO 의
-  `valkey_version`(=`9.1.0`)에 있습니다. 클러스터로 확장한다면 `valkey-glide` 로 교체를
-  검토하세요(교체 지점은 `app/checkpointer.py` 한 곳).
+- **클라이언트: Valkey GLIDE** — `redis://` URL 대신 host/port 로 연결하므로
+  `app/checkpointer.py` 가 URL 을 파싱합니다. RESP3 가 기본이고, 원자적 다중 키 쓰기는
+  `Batch(is_atomic=True)` + `client.exec(...)` 로 합니다(redis-py 의 pipeline 대체).
+  성능은 **서버**(독립 프로세스)가 내므로 단일 노드에선 클라이언트 선택과 거의 무관하지만,
+  GLIDE 는 클러스터/리플리카 토폴로지 관리가 강점입니다.
+- **버전 표기 주의** — Valkey 는 클라이언트 호환을 위해 INFO 의 `redis_version` 을
+  `7.2.4` 로 보고합니다. 실제 엔진 버전은 `valkey_version`(=`9.1.0`)·`server_name:valkey`
+  에 있습니다.
 - **모듈 오류(`FT.CREATE`/`JSON.SET`)?** — 이 구현엔 해당 없음. 코어 명령어만 쓰므로
   RedisJSON/RediSearch 가 없어도 됩니다.
 - **qwen3 `<think>` 출력** — qwen3 계열은 reasoning 을 본문에 섞을 수 있어,

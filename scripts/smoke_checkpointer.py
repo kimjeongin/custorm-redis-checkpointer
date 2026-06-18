@@ -6,18 +6,18 @@ Run (with `docker compose up -d` and Ollama already running):
 
 It sends two turns on one thread (the 2nd depends on remembering the 1st),
 then prints the checkpoint count, the stored message count, the raw Valkey
-keys, and the TTL on a checkpoint key — so you can see the saver actually
-wrote data AND that the sliding expiry is set.
+keys, and the TTL on each — so you can see the saver actually wrote data AND
+that the sliding expiry is set. All inspection goes through the same GLIDE
+client the saver uses.
 """
 
 import asyncio
 
-import redis.asyncio as aredis
+from glide import InfoSection
 from langchain_core.messages import HumanMessage
 
 from app.chat import extract_answer
 from app.checkpointer import make_checkpointer
-from app.config import settings
 from app.graph import build_graph
 
 THREAD_ID = "smoke-thread"
@@ -45,25 +45,33 @@ async def main():
         state = await graph.aget_state(config)
         stored = len((state.values or {}).get("messages", []))
 
+        # --- inspect Valkey through the saver's GLIDE client (still open) ---
+        client = checkpointer.client
+        info = (await client.info([InfoSection.SERVER])).decode()
+        fields = dict(
+            line.split(":", 1) for line in info.splitlines() if ":" in line
+        )
+        server = f"{fields.get('server_name', '?')} {fields.get('valkey_version', '?')}"
+
+        keys, cursor = [], b"0"
+        while True:
+            cursor, batch = await client.scan(cursor, match="checkpoint*", count=500)
+            keys += [k.decode() for k in batch]
+            if cursor == b"0":
+                break
+        keys.sort()
+        ttls = {k: await client.ttl(k) for k in keys[:10]}
+
     print("\n--- verification ---")
     print(f"thread_id            : {THREAD_ID}")
     print(f"checkpoints in thread: {checkpoint_count}")
     print(f"messages persisted   : {stored}")
-
-    client = aredis.from_url(settings.valkey_url)
-    info = await client.info("server")
-    # Valkey advertises redis_version=7.2.4 for client compat; the real engine
-    # version lives in valkey_version.
-    server = f"{info.get('server_name', '?')} {info.get('valkey_version') or info.get('redis_version', '?')}"
-    keys = sorted(k.decode() if isinstance(k, bytes) else k for k in await client.keys("checkpoint*"))
     print(f"server (INFO)        : {server}")
     print(f"valkey keys 'checkpoint*': {len(keys)}")
     for key in keys[:10]:
-        ttl = await client.ttl(key)
-        print(f"    {key}  (ttl={ttl}s)")
+        print(f"    {key}  (ttl={ttls[key]}s)")
     if len(keys) > 10:
         print(f"    … (+{len(keys) - 10} more)")
-    await client.aclose()
 
 
 if __name__ == "__main__":
