@@ -13,8 +13,8 @@ def build_ui() -> gr.Blocks:
     with gr.Blocks(title="Redis Checkpointer Chatbot", fill_height=True) as demo:
         gr.Markdown(
             "# 🤖 Redis Checkpointer Chatbot\n"
-            "FastAPI + LangChain + LangGraph + Ollama. 멀티턴 메모리는 "
-            "**AsyncRedisSaver** 가 `thread_id` 단위로 관리합니다."
+            "FastAPI + LangChain + LangGraph + Ollama. 멀티턴 메모리는 직접 만든 "
+            "**Valkey 체크포인터**가 `thread_id` 단위로 관리합니다."
         )
 
         # Callable default -> a fresh thread_id per browser session.

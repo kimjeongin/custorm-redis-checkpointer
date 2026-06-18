@@ -19,16 +19,16 @@ def _require_graph():
 
 @router.get("/health")
 async def health():
-    """Liveness + dependency check (Redis & Ollama)."""
+    """Liveness + dependency check (Valkey & Ollama)."""
     status: dict = {"app": "ok", "model": settings.ollama_model}
 
     try:
-        client = aredis.from_url(settings.redis_url)
+        client = aredis.from_url(settings.valkey_url)
         await client.ping()
         await client.aclose()
-        status["redis"] = "connected"
+        status["valkey"] = "connected"
     except Exception as exc:  # noqa: BLE001
-        status["redis"] = f"error: {exc}"
+        status["valkey"] = f"error: {exc}"
 
     try:
         async with httpx.AsyncClient(timeout=3.0) as http:

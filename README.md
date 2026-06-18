@@ -1,39 +1,59 @@
-# Custom Redis Checkpointer Chatbot
+# Custom Valkey Checkpointer Chatbot
 
 FastAPI + LangChain + LangGraph + Ollama 로 만든 **멀티턴 챗봇**입니다.
-대화 메모리는 LangGraph 의 체크포인터가 담당하며, 1단계인 지금은 공식
-`langgraph-checkpoint-redis` 의 **`AsyncRedisSaver`** 를 사용합니다.
-(다음 단계에서 이 부분을 직접 만든 *custom* 체크포인터로 교체하는 것이 목표입니다.)
+대화 메모리는 LangGraph 체크포인터가 담당하며, **직접 구현한 Valkey 체크포인터**
+(`app/valkey_checkpointer.py`) 가 `thread_id` 단위로 관리합니다.
 
 > 핵심 동작: 클라이언트는 매 턴마다 **새 메시지 1개 + `thread_id`** 만 보냅니다.
-> 이전 대화는 Redis 체크포인터가 `thread_id` 기준으로 다시 불러오므로, 서버가
-> 상태를 들고 있지 않아도 멀티턴이 됩니다.
+> 이전 대화는 체크포인터가 `thread_id` 기준으로 다시 불러오므로, 서버가 상태를
+> 들고 있지 않아도 멀티턴이 됩니다.
+
+## 왜 Valkey + 커스텀 체크포인터인가
+
+이 프로젝트의 핵심 결정입니다.
+
+- **Redis 8 라이선스 회피** — Redis 8 은 AGPLv3 / RSALv2 / SSPLv1 의 트라이 라이선스입니다.
+  AGPLv3 의 네트워크 카피레프트 조항 때문에 많은 조직 정책에서 막히고, 나머지 둘은
+  서비스 제공을 제한합니다. **Valkey** 는 Redis 7.2.4 에서 포크된 Linux Foundation
+  프로젝트로 **BSD-3-Clause** 순수 오픈소스라 이 문제가 없습니다. (최신 **9.1** 사용)
+- **공식 `langgraph-checkpoint-redis` 는 Valkey 에서 동작하지 않음** — 이 라이브러리는
+  체크포인트를 **RedisJSON** 으로 저장하고 **RediSearch** 인덱스로 조회합니다. 두 모듈은
+  Redis 8 엔 내장돼 있지만 **Valkey 엔 없습니다**(valkey-search 는 벡터 검색 위주의 부분
+  구현이라 대체 불가). → 그래서 `BaseCheckpointSaver` 를 상속해 **코어 명령어만** 쓰는
+  체크포인터를 직접 만들었습니다.
+- **덤으로 얻은 네이티브 TTL** — 코어 `EXPIRE` 로 스레드마다 슬라이딩 TTL 을 겁니다.
+  유휴 스레드는 알아서 사라지므로, Postgres 처럼 크론잡으로 직접 청소할 필요가 없습니다.
+
+> 동작(get/put/list/delete 계약)은 공식 세이버와 **동일**합니다. 저장 레이아웃과
+> "모듈/인덱스가 필요 없다"는 점만 다릅니다.
 
 ## 구성
 
 | 영역 | 사용 기술 |
 |---|---|
-| 백엔드 | FastAPI 0.137+, Uvicorn |
+| 백엔드 | FastAPI, Uvicorn |
 | 그래프/LLM | LangGraph 1.x, LangChain 1.x, `langchain-ollama` (ChatOllama) |
-| 체크포인터 | `langgraph-checkpoint-redis` 0.4+ (`AsyncRedisSaver`) |
+| 체크포인터 | **직접 구현** `AsyncValkeySaver` (`BaseCheckpointSaver` 상속, 코어 명령어만) |
+| 클라이언트 | `redis-py` (RESP3) — Valkey 에 그대로 연결 |
 | UI | Gradio 6.x (FastAPI 에 mount) |
 | 모델 | Ollama `qwen3.5:2b` (호스트에서 실행) |
-| 저장소 | **Redis 8** (쿼리 엔진 + JSON 모듈 내장) |
-| 대시보드 | **RedisInsight** |
+| 저장소 | **Valkey 9.1** (모듈 불필요) |
+| 대시보드 | RedisInsight (RESP 호환이라 Valkey 도 브라우징 가능) |
 
 ```
 app/
-  config.py        # 환경설정 (pydantic-settings)
-  checkpointer.py  # AsyncRedisSaver 생성/초기화  ← 추후 custom 으로 교체할 지점
-  graph.py         # 단일 노드 채팅 그래프 + ChatOllama
-  chat.py          # 서비스 계층 (invoke/stream/history, <think> 제거)
-  schemas.py       # 요청/응답 모델
-  api.py           # REST 엔드포인트
-  ui.py            # Gradio UI
-  main.py          # FastAPI 앱 + lifespan + Gradio mount
+  config.py              # 환경설정 (valkey_url, 체크포인터 TTL/prefix)
+  valkey_checkpointer.py # ★ 커스텀 체크포인터 (코어 명령어 + 슬라이딩 TTL)
+  checkpointer.py        # 체크포인터 생성 (redis-py 연결; asetup 불필요)  ← 교체 지점
+  graph.py               # 단일 노드 채팅 그래프 + ChatOllama
+  chat.py                # 서비스 계층 (invoke/stream/history, <think> 제거)
+  schemas.py             # 요청/응답 모델
+  api.py                 # REST 엔드포인트
+  ui.py                  # Gradio UI
+  main.py                # FastAPI 앱 + lifespan + Gradio mount
 scripts/
-  smoke_checkpointer.py  # 체크포인터 동작만 단독 검증
-docker-compose.yml # Redis 8 + RedisInsight
+  smoke_checkpointer.py  # 체크포인터 동작 단독 검증 (멀티턴 + 키 + TTL)
+docker-compose.yml       # Valkey 9.1 + RedisInsight
 ```
 
 ## 사전 준비
@@ -47,7 +67,7 @@ docker-compose.yml # Redis 8 + RedisInsight
 # 0) (선택) 환경설정 커스터마이즈
 cp .env.example .env
 
-# 1) 인프라(Redis 8 + RedisInsight) 기동
+# 1) 인프라(Valkey 9.1 + RedisInsight) 기동
 docker compose up -d
 
 # 2) 의존성 설치 (Python 3.13 venv 를 uv 가 자동 생성)
@@ -64,13 +84,12 @@ uv run uvicorn app.main:app --reload
 | http://localhost:5540 | RedisInsight 대시보드 |
 
 > 앱은 호스트에서 직접 실행합니다. 그래야 Ollama(`localhost:11434`) 와
-> Redis(`localhost:6379`) 에 추가 네트워크 설정 없이 바로 붙습니다.
+> Valkey(`localhost:6379`) 에 추가 네트워크 설정 없이 바로 붙습니다.
 
 ## 멀티턴 확인
 
-UI 에서:
-1. "내 이름은 정인이야" → 2. "내 이름 뭐라고 했지?" 로 기억 여부 확인.
-   상단 **Thread ID** 가 곧 Redis 메모리 키이며, **새 대화** 버튼으로 초기화됩니다.
+UI 에서: 1. "내 이름은 정인이야" → 2. "내 이름 뭐라고 했지?" 로 기억 여부 확인.
+상단 **Thread ID** 가 곧 메모리 키이며, **새 대화** 버튼으로 초기화됩니다.
 
 REST 로:
 ```bash
@@ -79,60 +98,50 @@ curl -s localhost:8000/chat -H 'content-type: application/json' \
 curl -s localhost:8000/chat -H 'content-type: application/json' \
   -d '{"thread_id":"t1","message":"내 이름 뭐라고 했지?"}'
 
-# 저장된 대화 그대로 확인
 curl -s localhost:8000/threads/t1/history | jq
 ```
 
-체크포인터만 단독으로 검증:
+체크포인터만 단독으로 검증(멀티턴 회상 + 키 + TTL 출력):
 ```bash
 uv run python -m scripts.smoke_checkpointer
 ```
 
-## RedisInsight 에서 체크포인트 보기
+## 저장 레이아웃 (RedisInsight 에서 보기)
 
-http://localhost:5540 접속하면 **`crc-redis` 데이터베이스가 이미 추가/연결**되어 있습니다.
-약관 동의나 수동 추가가 필요 없습니다 — `docker-compose.yml` 의 RedisInsight
-환경변수로 자동 설정됩니다:
+http://localhost:5540 접속하면 **`crc-valkey` 데이터베이스가 이미 추가/연결**되어 있습니다
+(`docker-compose.yml` 의 RedisInsight 환경변수로 자동 설정). Browser 탭에서:
 
-```yaml
-RI_ACCEPT_TERMS_AND_CONDITIONS: "true"  # EULA 자동 동의
-RI_REDIS_HOST: redis                    # compose 서비스 이름
-RI_REDIS_PORT: "6379"
-RI_REDIS_ALIAS: crc-redis               # 목록에 보일 이름
-```
+- `checkpoint:cp:{thread}:{ns}:{id}` — 체크포인트 본문 (HASH: `cp` / `metadata` / `parent`)
+- `checkpoint:writes:{thread}:{ns}:{id}` — 보류 중인 채널 쓰기 (HASH)
+- `checkpoint:index:{thread}:{ns}` — 정렬/최신 조회용 인덱스 (**ZSET** — RediSearch 대체)
+- `checkpoint:threads` — 전체 스레드 목록 (SET, 크로스-스레드 조회용)
 
-`crc-redis` 클릭 → **Browser** 탭에서 키를 확인합니다.
-
-- `checkpoint:*` — 체크포인트 본문
-- `checkpoint_write:*` — 채널 쓰기 기록
-- `checkpoint_blob:*` — 큰 값(blob)
-- `checkpoint_latest:*` — 스레드별 최신 체크포인트 포인터
-- Search 탭에서 체크포인터가 만든 인덱스(`FT.INFO`)도 확인 가능합니다.
-
+각 키에는 **TTL 이 걸려 카운트다운**합니다(기본 7일, 매 쓰기마다 갱신되는 슬라이딩 방식).
 `thread_id` 별로 키가 쌓이고, 턴을 거듭할수록 체크포인트가 늘어나는 것을 볼 수 있습니다.
 
-> 참고: env 로 주입한 연결은 RedisInsight 재시작 때마다 다시 적용됩니다. 환경변수를
-> 지우고 재시작하면 사전 등록된 연결도 사라집니다(수동 추가 분은 영향 없음).
+> 공식 세이버와 달리 **인덱스 생성(`asetup()`) 단계가 없고**, RedisJSON/RediSearch
+> 같은 **모듈도 필요 없습니다**. 순수 코어 명령어(HSET/ZADD/SADD/SCAN/EXPIRE)만 씁니다.
 
 ## REST API
 
 | 메서드 | 경로 | 설명 |
 |---|---|---|
-| `GET` | `/health` | Redis/Ollama 연결 및 모델 보유 여부 |
+| `GET` | `/health` | Valkey/Ollama 연결 및 모델 보유 여부 |
 | `POST` | `/chat` | 단일 응답 (`{thread_id, message}` → `{reply}`) |
 | `POST` | `/chat/stream` | SSE 토큰 스트리밍 |
 | `GET` | `/threads/{id}/history` | 저장된 대화 조회 |
-| `DELETE` | `/threads/{id}` | 해당 thread 체크포인트 삭제 |
+| `DELETE` | `/threads/{id}` | 해당 thread 체크포인트 삭제 (`adelete_thread`) |
 
 ## 참고 / 트러블슈팅
 
-- **qwen3 `<think>` 출력**: qwen3 계열은 reasoning(`<think>...</think>`)을 본문에
-  섞어 내보낼 수 있어, `app/chat.py` 의 `extract_answer()` 가 이를 제거합니다.
-- **Redis 모듈**: `AsyncRedisSaver` 는 RediSearch/RedisJSON 명령을 사용합니다.
-  Redis 8 공식 이미지는 이를 내장합니다. 만약 `FT.CREATE`/`JSON.SET` 관련
-  오류가 나면 `docker-compose.yml` 의 이미지를 `redis/redis-stack-server:latest`
-  로 바꾸면 됩니다.
-- **`redis` 클라이언트 버전**: Python `redis` 라이브러리는 `redisvl` 제약으로 `<8.0`
-  으로 고정됩니다. 이는 **서버**인 Redis 8 과 무관하며, 6.x/7.x 클라이언트가 Redis 8
-  서버에 정상 연결됩니다.
-- **Docker 데몬**: `docker compose up` 전에 Docker Desktop 이 실행 중이어야 합니다.
+- **redis-py 로 Valkey 에 붙어도 되나?** — 됩니다. Valkey 는 RESP 프로토콜 호환이고,
+  성능은 **서버**(독립 프로세스)가 내므로 클라이언트 선택과 무관합니다. Valkey 는 클라이언트
+  호환을 위해 `redis_version` 을 `7.2.4` 로 보고하지만, 실제 엔진 버전은 INFO 의
+  `valkey_version`(=`9.1.0`)에 있습니다. 클러스터로 확장한다면 `valkey-glide` 로 교체를
+  검토하세요(교체 지점은 `app/checkpointer.py` 한 곳).
+- **모듈 오류(`FT.CREATE`/`JSON.SET`)?** — 이 구현엔 해당 없음. 코어 명령어만 쓰므로
+  RedisJSON/RediSearch 가 없어도 됩니다.
+- **qwen3 `<think>` 출력** — qwen3 계열은 reasoning 을 본문에 섞을 수 있어,
+  `app/chat.py` 의 `extract_answer()` 가 이를 제거합니다.
+- **Docker 데몬** — `docker compose up` 전에 Docker Desktop 이 실행 중이어야 합니다.
+- **TTL 조정** — `CHECKPOINT_TTL_SECONDS`(기본 604800=7일). `0` 이면 만료 없음.

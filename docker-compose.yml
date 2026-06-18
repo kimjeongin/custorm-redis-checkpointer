@@ -1,20 +1,25 @@
-# Test infrastructure: Redis 8 (bundles the query engine + JSON the
-# checkpointer needs) and RedisInsight (the dashboard).
+# Test infrastructure: Valkey (BSD-licensed Redis fork) + RedisInsight.
+#
+# We moved off Redis 8 for licensing reasons (AGPLv3/RSALv2/SSPLv1). Valkey is
+# BSD-3-Clause, so there is no copyleft / no "can't offer as a service" clause.
+#
+# The custom checkpointer (app/valkey_checkpointer.py) uses only CORE commands,
+# so plain Valkey works with NO modules — no RediSearch/RedisJSON needed.
 #
 # The app itself (FastAPI + Gradio) runs on the host via `uv run`, so it can
 # reach Ollama at localhost:11434 without extra container networking.
 services:
-  redis:
-    image: redis:8
-    container_name: crc-redis
+  valkey:
+    image: valkey/valkey:9.1
+    container_name: crc-valkey
     ports:
       - "6379:6379"
     # Persist to disk so checkpoints survive restarts (nice for inspecting them).
-    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    command: ["valkey-server", "--appendonly", "yes", "--save", "60", "1"]
     volumes:
-      - redis-data:/data
+      - valkey-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "valkey-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -27,18 +32,18 @@ services:
     environment:
       # Skip the EULA/telemetry consent screen.
       RI_ACCEPT_TERMS_AND_CONDITIONS: "true"
-      # Pre-register the Redis connection so the DB shows up automatically.
-      # (Single connection -> the "*" suffix is omitted; host is the compose
-      # service name "redis".)
-      RI_REDIS_HOST: redis
+      # Pre-register the connection so the DB shows up automatically. RedisInsight
+      # speaks RESP, so it browses Valkey just like Redis. (Host is the compose
+      # service name "valkey".)
+      RI_REDIS_HOST: valkey
       RI_REDIS_PORT: "6379"
-      RI_REDIS_ALIAS: crc-redis
+      RI_REDIS_ALIAS: crc-valkey
     volumes:
       - redisinsight-data:/data
     depends_on:
-      redis:
+      valkey:
         condition: service_healthy
 
 volumes:
-  redis-data:
+  valkey-data:
   redisinsight-data:

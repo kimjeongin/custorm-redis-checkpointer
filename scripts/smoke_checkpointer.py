@@ -1,12 +1,13 @@
-"""Directly verify that AsyncRedisSaver persists checkpoints to Redis.
+"""Directly verify that the custom Valkey checkpointer persists checkpoints.
 
 Run (with `docker compose up -d` and Ollama already running):
 
     uv run python -m scripts.smoke_checkpointer
 
 It sends two turns on one thread (the 2nd depends on remembering the 1st),
-then prints the checkpoint count, the stored message count, and the raw
-Redis keys so you can see the checkpointer actually wrote data.
+then prints the checkpoint count, the stored message count, the raw Valkey
+keys, and the TTL on a checkpoint key — so you can see the saver actually
+wrote data AND that the sliding expiry is set.
 """
 
 import asyncio
@@ -49,14 +50,20 @@ async def main():
     print(f"checkpoints in thread: {checkpoint_count}")
     print(f"messages persisted   : {stored}")
 
-    client = aredis.from_url(settings.redis_url)
+    client = aredis.from_url(settings.valkey_url)
+    info = await client.info("server")
+    # Valkey advertises redis_version=7.2.4 for client compat; the real engine
+    # version lives in valkey_version.
+    server = f"{info.get('server_name', '?')} {info.get('valkey_version') or info.get('redis_version', '?')}"
     keys = sorted(k.decode() if isinstance(k, bytes) else k for k in await client.keys("checkpoint*"))
-    await client.aclose()
-    print(f"redis keys 'checkpoint*': {len(keys)}")
+    print(f"server (INFO)        : {server}")
+    print(f"valkey keys 'checkpoint*': {len(keys)}")
     for key in keys[:10]:
-        print("   ", key)
+        ttl = await client.ttl(key)
+        print(f"    {key}  (ttl={ttl}s)")
     if len(keys) > 10:
         print(f"    … (+{len(keys) - 10} more)")
+    await client.aclose()
 
 
 if __name__ == "__main__":
